@@ -1,283 +1,246 @@
-# ESP32-CAM obstacle-avoiding car
+# ESP32-CAM Self-Driving Car (imitation learning)
 
-A mini car with an **ESP32-CAM (OV5640)**. The camera streams video over WiFi to a PC.
-The PC runs an AI (YOLO + OpenCV), decides what to do, and sends back one command:
-**forward, left, right or stop**. The same ESP32-CAM board receives the command and
-drives the motors through an L298N.
+A mini car with an ESP32-CAM (OV5640) that follows a road painted on the floor from **START** to **A**.
+The camera streams video over WiFi to a PC. A small AI model on the PC looks at each frame and answers
+**forward / left / right / stop**. The PC sends that command back, and the same ESP32-CAM board drives the motors
+through an L298N.
+
+The model is trained by **imitation (behaviour cloning)**: we drive the car by hand from a phone, the PC saves every frame
+together with the button that was pressed, and a pretrained image classifier is fine-tuned on those frames.
+It is supervised learning, not reinforcement learning.
 
 ```
- ESP32-CAM  ---- video over WiFi ---->  PC (Python + AI)
-     ^                                      |
-     |                                      |  one command over WiFi
-     +---- /action=FORWARD | LEFT | RIGHT | STOP
-     |
-  L298N driver --> 2 motors
+ Phone (hand driving)          PC (Python)                    Car
+ ┌────────────┐  /cmd       ┌──────────────────┐   /stream   ┌─────────────────────┐
+ │ web page   │────────────▶│ collect_drive.py │◀────────────│ ESP32-CAM (camera)  │
+ └────────────┘             │ road_ai.py       │   /cmd      │   ├─ L298N ─ 2 motors│
+                            │  YOLOv8n-cls     │────────────▶│   └─ safety timer    │
+                            └──────────────────┘             └─────────────────────┘
 ```
-
-**Goal:** drive from point A to point B (a printed marker) without hitting obstacles.
 
 ---
 
-## Where we are now
-
-| Part | Status |
-|---|---|
-| Camera streaming (320x240, about 5 fps, heat under control) | Working |
-| AI detects objects and splits the view into left / centre / right | Working |
-| AI decisions (tested live): obstacle on the right gives `L`, on the left gives `R`, big obstacle in front gives `S` | Working |
-| Car driven by the AI commands through the L298N | Wired and answering commands, floor tests in progress |
-| Smarter decisions (walls, smoothing, reaching point B reliably) | **This is where the team can help** |
-
----
-
-## For the team: you do NOT need the car
-
-Everything about the decision logic can be developed with the recorded videos and photos.
-
-### 1. Setup (Windows, once)
-
-You need **Python 3.10, 3.11 or 3.12**. Newer versions (3.13+) often do not work with the AI libraries.
-
-```bash
-git clone <repo-url>
-cd <repo-folder>/pc
-py -3.12 -m venv venv
-venv\Scripts\activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
-```
-
-Linux / Mac: use `python3 -m venv venv` and `source venv/bin/activate`.
-
-Notes:
-- The prompt must start with `(venv)` after activating. Do this **every time** you open a new terminal.
-- If PowerShell blocks `activate`, run `Set-ExecutionPolicy -Scope Process Bypass` first.
-- Always install with `python -m pip` (plain `pip` can belong to another Python version and gives "No module named cv2").
-- The first run downloads the AI model `yolov8n.pt` (about 6 MB), so you need internet **once**.
-
-### 2. Run the AI on a sample video
-
-```bash
-python car_ai.py --source ../data/samples/FILE_NAME.mp4
-```
-
-Use any `.mp4` from `data/samples/`. A window opens:
-
-| On screen | Meaning |
-|---|---|
-| Red boxes | Objects found by YOLO |
-| Two blue / yellow vertical lines | The three zones: left, centre, right |
-| `L:0.00 C:0.00 R:0.00` | How much of each zone is covered by objects (0 to 1) |
-| Top text: `AVOID cmd=L` | The state and the command the AI would send |
-
-Keys: `space` pause, `q` quit. **Nothing is sent to any car unless you add `--send`.**
-
-To run on photos instead, point `--source` at a folder that contains `.jpg` / `.png` files.
-(A folder with only `.mp4` files will show nothing; give a single video file instead.)
-
-### 3. Score all videos automatically
-
-`data/samples/labels.csv` says which command is correct for each clip:
-
-```
-obstacle_center_left_free_20261116_153000.mp4,L
-blocked_all_20261116_154000.mp4,S
-```
-
-Then run:
-
-```bash
-python evaluate_clips.py ../data/samples
-```
-
-It prints, for every clip, the expected command, the most common command the AI gave,
-the percentage of each command (for example `L:72% R:20% S:8%`), and PASS / FAIL.
-**Use this score to prove that your version of `decide()` is better than the previous one.**
-
-### 4. What to improve
-
-Everything happens in the function `decide()` in `pc/car_ai.py`.
-
-- **Input:** one BGR frame (320x240) and the YOLO detections.
-- **Output:** a command `F`, `L`, `R` or `S`, a state text, and the three zone scores.
-
-How it decides today (in this order):
-
-| Situation | State | Command |
-|---|---|---|
-| Marker (ArUco ID 0) is big, so we arrived | `ARRIVED` | `S` |
-| Object in the centre, one side freer | `AVOID` | `L` or `R` toward the freer side |
-| Left, centre and right all blocked | `BLOCKED` | `S` |
-| Marker visible on the left / right | `ALIGN` | `L` / `R` |
-| Marker visible in the centre | `GO` | `F` |
-| Nothing detected | `SEARCH` | `F` (set by `SEARCH_TURN`) |
-
-Settings at the top of `car_ai.py`: `OBSTACLE_THR`, `CONF`, `ROI_TOP`, `SEARCH_TURN`,
-`SMOOTH_N`, `ARRIVED_AREA`, `TARGET_ID`.
-
-A small majority vote over the last 3 decisions already reduces left/right flicker (`SMOOTH_N`).
-A stop is never delayed.
-
-**Ideas, from most useful to least:**
-1. **Plain walls and boxes are often missed** (YOLO only knows certain objects like bottle, chair, cup, person). Detect them with edges, floor segmentation, or "the image gets blurry / uniform when close".
-2. Remember where the marker was last seen and turn back toward it when it is lost.
-3. Better steering toward the marker (smaller turns instead of full spins).
-4. Handle dead ends (blocked on all sides: back up, then turn).
-5. Smarter smoothing without adding delay to stops.
-
-### 5. Important: realistic data
-
-- The real camera is **320x240, about 5 fps, soft picture**. Phone videos are much sharper, so
-  the scripts resize them to 320x240 automatically. **Do not tune thresholds on 1080p footage.**
-- At 5 fps the car reacts about 0.2 to 0.5 seconds late, so decisions must be safe and simple.
-- The picture is already corrected for mirroring: **left is left**.
-- The camera is slow in dim light, so test with bright light too.
-- More recordings: <GOOGLE DRIVE LINK>. Put big files there, not in git (GitHub limit is 100 MB per file).
-
----
-
-## For the person with the car
-
-### Hardware
+## 1. Hardware
 
 | Part | Notes |
 |---|---|
-| ESP32-CAM, AI-Thinker style, with OV5640 | Programmed with the ESP32-CAM-MB USB board |
-| L298N motor driver + 2 DC motors | **ENA and ENB jumpers stay ON** (full speed, no speed pins) |
-| Motor battery (about 6.5 V) | Only connected to the L298N (12V terminal) |
-| Lithium 3.7 V + boost converter set to 5.0 V | Powers the ESP32-CAM (5V pin) |
-| 470 uF capacitor | Across the ESP32-CAM 5V and GND |
-| Printed ArUco marker, ID 0 (4x4 dictionary) | Placed at point B |
+| ESP32-CAM (AI-Thinker, PSRAM) + OV5640 | on an ESP32-CAM-MB USB programmer (CH340) |
+| L298N motor driver + 2 DC motors | **ENA and ENB jumpers stay ON**; speed is set by PWM on the IN pins |
+| Motor battery (about 6.5 V) | only to the L298N 12V terminal, negative to the L298N GND |
+| Li-ion 3.7 V + boost converter set to 5.0 V | feeds the ESP32-CAM 5V pin, 470 uF capacitor across 5V and GND |
+| Phone hotspot (2.4 GHz) | the PC, the phone and the car must be on the same network |
 
-### Wiring (final pins that work)
+Only the **grounds** of the two batteries are joined (ESP32-CAM GND to L298N GND).
 
-| ESP32-CAM | L298N | Function |
+### Motor wiring
+
+| ESP32-CAM pin | L298N | Motor |
 |---|---|---|
-| GPIO 13 | IN1 | Left motor direction |
-| GPIO 15 | IN2 | Left motor direction |
-| GPIO 14 | IN3 | Right motor direction |
-| GPIO 2 | IN4 | Right motor direction |
-| GND | GND | **Common ground (required)** |
+| GPIO 13 | IN1 | left |
+| GPIO 15 | IN2 | left |
+| GPIO 14 | IN3 | right |
+| GPIO 2 | IN4 | right |
 
-- L298N OUT1/OUT2 go to the left motor, OUT3/OUT4 to the right motor.
-- Motor battery + goes to the L298N 12V terminal, battery - goes to the L298N GND terminal.
-- Boost converter OUT+ (5.0 V) goes to the ESP32-CAM 5V pin, OUT- goes to the GND pin.
-- **Only the grounds are joined** between the two batteries. Never join the two + wires.
-- Do not use the USB programmer at the same time as the battery.
-- GPIO 15 and GPIO 2 are boot pins: if the upload fails, unplug the IN2 and IN4 wires, upload, then plug them back.
-- The camera uses GPIO 5, 18, 19, 21, 22 and 23, which is why the motors use the free pins 13, 15, 14 and 2.
-
-### What each command does
-
-| Link | Short | Result |
-|---|---|---|
-| `/action=FORWARD` | F | Both wheels forward |
-| `/action=BACKWARD` | B | Both wheels backward |
-| `/action=LEFT` | L | Spin left (left wheel back, right forward) |
-| `/action=RIGHT` | R | Spin right (left wheel forward, right back) |
-| `/action=STOP` | S | Stop |
-
-Safety: the car **stops by itself** if no command arrives for 0.3 seconds, or if WiFi is lost.
-(So in a browser the wheels only turn for a moment. That is normal.)
-The older links `/cmd?d=F` (F, B, L, R, S) also work.
-
-### Firmware (Arduino IDE)
-
-File: `firmware/esp32_cam_car/esp32_cam_car.ino`
-
-- Board: **AI Thinker ESP32-CAM**, PSRAM: **Enabled**, Partition scheme: **Huge APP**.
-- Enter your **own WiFi name and password** in the file **locally**. **Never commit them to GitHub.**
-  Use a 2.4 GHz network (a phone hotspot worked best; the home router gave about 1 fps).
-- Upload, open the Serial Monitor at 115200 baud, press RST, and read the line `Ready: http://...`.
-  That is the IP address (it changes with the hotspot).
-
-Heat settings (the OV5640 runs hot): 10 MHz camera clock, 320x240, one frame buffer,
-40 ms pause between frames, reduced sensor drive strength, WiFi power 15 dBm, flash LED off.
-If it is still too hot: lower `XCLK_FREQ` to 8000000, add a small heatsink on the back of the camera.
-
-### Step-by-step test (do not skip steps)
-
-Replace `CAM_IP` with the IP address.
-
-1. **Camera:** open `http://CAM_IP:81/stream` in a browser. You should see the picture. **Close the tab afterwards**
-   (the stream serves only one viewer, and the Python script needs it).
-2. **Wheels in the air.** Open `http://CAM_IP/action=FORWARD`. Both wheels must go forward, then stop after about 0.3 s.
-   - One wheel wrong: swap that motor's two wires.
-   - Both wheels backward: set `SWAP_MOTOR_DIRECTION` to 1 in the sketch.
-   - Check `LEFT` and `RIGHT` too.
-3. **AI without moving the car:**
-   ```bash
-   python car_ai.py --source stream --ip CAM_IP
-   ```
-   Put a bottle in the centre, on the left, on the right. Check the states and commands.
-4. **AI drives, wheels in the air:**
-   ```bash
-   python car_ai.py --source stream --ip CAM_IP --motor-ip CAM_IP --send
-   ```
-   The camera and the motors are on the same board, so both options use the same address.
-   The car starts **stopped**. Press `g` to allow movement, `s` to stop, `space` to pause, `q` to quit (it sends a stop).
-5. **Floor test:** a large empty area, one obstacle about 1 m in front, the marker beyond it.
-   Keep a finger on `s`. The motors run at **full speed**, so be careful.
-
-### Record new data
-
-```bash
-python record_dataset.py --ip CAM_IP --scene obstacle_center
-```
-
-Keys: `r` start/stop video, `p` save a photo, `q` quit. Files go to `data/raw/` (ignored by git).
-Copy the good ones to `data/samples/` and add a line for each in `labels.csv`, then push.
-
-Scenes worth recording (10 to 20 seconds each): clear path, obstacle in the centre with the left free,
-the same with the right free, objects on the left only, on the right only, blocked on all sides,
-a gap in the middle, a plain wall close, an object approaching, the marker on the left / centre / right,
-bright and dim light. Hold the camera at the car's height (a few cm above the floor).
+The camera uses GPIO 5, 18, 19, 21, 22, 23, so these are the free pins.
+GPIO 15 and 2 are boot pins: **unplug IN2 and IN4 if an upload fails**.
+GPIO 4 is the flash LED (controlled by PWM from the firmware).
 
 ---
 
-## Troubleshooting
+## 2. Repository layout
+
+```
+esp32-cam-car/
+├── README.md
+├── .gitignore
+├── firmware/
+│   └── esp32_cam_car/
+│       └── esp32_cam_car.ino
+├── docs/
+│   └── project_record.pdf
+└── pc/
+    ├── requirements.txt
+    ├── collect_drive.py      record training frames while you drive from the phone
+    ├── split_data.py         build data/road/train and data/road/val
+    ├── road_ai.py            the trained model drives the car
+    ├── road_model.pt         trained model (not required in git)
+    ├── car_ai.py             older version: YOLO objects + ArUco marker
+    ├── stream_reader.py
+    ├── record_dataset.py
+    ├── evaluate_clips.py
+    └── data/
+        ├── raw/              old videos (git-ignored)
+        ├── samples/          shared clips + labels.csv
+        └── road/             road dataset: all/, train/, val/ (git-ignored)
+```
+
+Suggested `.gitignore`:
+
+```
+venv/
+data/raw/
+data/road/
+runs/
+__pycache__/
+```
+
+---
+
+## 3. Firmware (Arduino IDE)
+
+Settings: board **AI Thinker ESP32-CAM**, PSRAM **Enabled**, Partition **Huge APP**, esp32 core 3.3.x.
+
+1. Open `esp32_cam_car.ino` and set your WiFi name and password in the two placeholder lines.
+   **Never commit your real credentials.**
+2. Upload (unplug IN2 and IN4 if the upload fails).
+3. Open the Serial Monitor and read the car's IP address (`CAM_IP` below).
+
+What the firmware does:
+
+- Streams MJPEG video on port 81 with heat-friendly settings: XCLK 10 MHz, QVGA 320x240, JPEG quality 12,
+  1 frame buffer, 40 ms pause between frames, reduced sensor IO drive, WiFi TX 15 dBm. Horizontal mirror is ON.
+- Serves a **phone driving page** on port 80 with hold-to-drive buttons and sliders for speed, turn and pulse.
+- Makes the car slow with **PWM on the four IN pins** plus an on/off **pulse** (a percentage of every 200 ms).
+- **Safety:** the motors stop if no command arrives for 300 ms or if WiFi is lost.
+
+### HTTP endpoints
+
+| URL | Purpose |
+|---|---|
+| `http://CAM_IP/` | phone driving page |
+| `http://CAM_IP/view` | simple camera page |
+| `http://CAM_IP:81/stream` | MJPEG video (one viewer at a time) |
+| `/cmd?d=F\|B\|L\|R\|S` | drive command (must be repeated, see safety) |
+| `/action=FORWARD\|BACKWARD\|LEFT\|RIGHT\|STOP` | same, long form |
+| `/now` | command being given right now (used to label frames) |
+| `/set?speed=150&turn=160&pulse=60` | live speed settings (no query returns the current values) |
+| `/led?v=0..255` | flash LED brightness (keep low, it gets hot) |
+| `/on`, `/off`, `/status`, `/capture` | camera on/off, status JSON, one photo |
+
+### Speed settings
+
+| Setting | Meaning |
+|---|---|
+| `speed` / `turn` | PWM duty 0 to 255. Below about 100 the motors only hum. |
+| `pulse` | percent of each 200 ms the motors are ON (100 = continuous). Lower = slower. |
+
+Find good values with the phone sliders, then write them in `SPEED_DEFAULT`, `TURN_DEFAULT` and `PULSE_DEFAULT`
+at the top of the sketch. The sliders reset when the car reboots.
+
+---
+
+## 4. PC setup (Windows, PowerShell, Python 3.12)
+
+```
+cd pc
+python -m venv venv
+venv\Scripts\activate
+python -m pip install -r requirements.txt
+```
+
+`requirements.txt`: opencv-python, ultralytics, requests, numpy.
+Activate the venv (`venv\Scripts\activate`, the prompt shows `(venv)`) in every new terminal before running Python scripts.
+Always run the commands from the `pc` folder, because the scripts use relative paths.
+
+---
+
+## 5. Workflow
+
+### Step 1: Record training data
+
+Drive by hand from the phone (`http://CAM_IP/`) while the PC records. The camera allows only one viewer, so the
+phone page has no video: watch the car directly.
+
+```
+python collect_drive.py --ip CAM_IP
+```
+
+| Key (click the video window) | Action |
+|---|---|
+| `r` | start / stop recording |
+| `e` | end mode: unpressed frames are saved as `stop`. Turn it on **only when the car is parked at A** |
+| `q` | quit |
+
+Frames are saved in `data/road/all/forward|left|right|stop`. Backward is never saved.
+
+Good data:
+
+- 10 to 15 runs START to A, around 1000 to 1500 frames, and at least 60 clean `stop` frames at A.
+- Include **recovery runs**: start off-centre or at an angle and steer back.
+- Vary the light (sun patch, shade). Drive slowly and smoothly.
+- Open the folders and delete bad frames, especially any `stop` frame that was not taken at A.
+
+### Step 2: Split and train
+
+```
+python split_data.py
+yolo classify train data=data/road model=yolov8n-cls.pt imgsz=224 epochs=30 fliplr=0.0 name=road
+```
+
+- `fliplr=0.0` is important: the default left-right flip would swap the meaning of left and right.
+- `split_data.py` splits by blocks of consecutive frames, because random splitting would give a falsely high score.
+- Delete `data/road/train`, `data/road/val` and the `*.cache` files before splitting again.
+- If Windows complains about workers, add `workers=0`.
+- Copy the result: find `best.pt` (see the `Results saved to ...` line) and copy it to `pc/road_model.pt`.
+- To continue from your own model on slightly new data, use `model=road_model.pt epochs=15`.
+
+### Step 3: Let the AI drive
+
+```
+python road_ai.py --ip CAM_IP
+```
+
+Do not press `g` at first: push the car by hand and check that the label on the video matches what you would press.
+
+| Key | Action |
+|---|---|
+| `g` / `s` | go / stop |
+| `u` / `j` | speed +10 / -10 |
+| `i` / `k` | turn +10 / -10 |
+| `o` / `l` | pulse +10 / -10 |
+| `q` | quit |
+
+Options: `--model PATH`, `--conf 0.5` (below this the car stops), `--vote 3` (smoothing), `--arm 4` (seconds after `g`
+during which "stop" is ignored), `--stale 1.0` (no new frame for this long means the car stops).
+
+How it decides: the best class of each frame becomes a command; forward/left/right are smoothed by a 3-frame vote and
+`stop` is never delayed. Three confident `stop` frames in a row after the arming delay means **ARRIVED at A**.
+If the video freezes, the script sends stop and shows `NO VIDEO`.
+
+---
+
+## 6. How the AI works
+
+- **Model:** YOLOv8n-cls (YOLOv8 nano, classification), pretrained on ImageNet.
+- **Fine-tuning:** the pretrained backbone (edges, lines, shapes) is kept. The last 1000-class layer is replaced by a new
+  4-class layer (forward, left, right, stop). The whole network is then trained on our own frames.
+- **Learning type:** supervised imitation. The car copies the human driver and never explores on its own.
+- **Limits of this design:** one frame per decision (no memory), only as good as the driving data, and it knows only the
+  places and light it was trained on.
+
+---
+
+## 7. Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| `No module named cv2` | Activate the venv (`venv\Scripts\activate`) and install with `python -m pip install -r requirements.txt` |
-| Stream connection failed | PC and ESP32-CAM must be on the **same WiFi**. Check the IP. Test with `ping CAM_IP` |
-| Window stays black | Close any browser tab or phone that also views the stream |
-| Model download fails | The first run needs internet once. Afterwards it works offline |
-| No red boxes | Use objects YOLO knows (bottle, cup, chair, person), good light, or lower `CONF` to 0.25 |
-| Reacts to the floor | Raise `ROI_TOP` (try 0.5) |
-| Reacts too late | Lower `OBSTACLE_THR` (try 0.05) |
-| Car moves but turns the wrong way | Swap the left and right motor connections. Also check that the mirror setting is on |
-| Camera board resets when the motors start | Keep the separate batteries, check the 470 uF capacitor, charge the batteries |
-| Camera too hot | Lower the camera clock to 8 MHz, add a heatsink |
+| `ModuleNotFoundError: cv2` | the venv is not active: `venv\Scripts\activate` |
+| `Stream timeout triggered after 30 s` | another viewer holds the stream (old Python process or browser tab). Close it, check `http://CAM_IP/status`, and check the IP in the Serial Monitor. |
+| `overread 8` in the terminal | harmless damaged frame; if constant, the WiFi is weak (check `rssi` in `/status`) |
+| Wheels do not move | raise `speed`; below about 100 the motors only hum. Check the Serial Monitor for `CMD:` lines. |
+| Wheels spin the wrong way | set `SWAP_MOTOR_DIRECTION` to 1, or swap that motor's wires |
+| Car stops right at START | `stop` folder contains frames that are not at A. Clean it and retrain. |
+| Car drifts off the road | record more recovery runs |
+| Car resets when the LED is bright | lower `/led`; the 5 V supply browns out |
+| Upload fails | unplug IN2 and IN4 (GPIO 15 and 2 are boot pins) |
+| Router WiFi gives about 1 fps | use the phone hotspot (about 5.6 fps) |
 
 ---
 
-## Known limits
+## 8. Known limits
 
-- About **5 fps** and 320x240, so the car must move slowly.
-- YOLO only recognises certain objects, so **plain walls and boxes can be missed** and the car can drive into them.
-  A front ultrasonic sensor would fix this.
-- Without a marker in view, the car drives forward and avoids what it sees. It does not know where B is.
-- The AI runs on the PC, so the car needs WiFi.
-
----
-
-## Project layout
-
-```
-firmware/esp32_cam_car/esp32_cam_car.ino   code on the ESP32-CAM (stream + motor commands)
-pc/car_ai.py                               the AI and the decision function decide()
-pc/stream_reader.py                        reads the camera stream (newest frame only)
-pc/record_dataset.py                       records videos and photos from the camera
-pc/evaluate_clips.py                       scores the AI on labelled videos
-pc/requirements.txt                        Python libraries
-data/samples/                              short test clips and labels.csv
-```
-
-## Workflow
-
-Create a branch for your work (`git checkout -b yourname-feature`), push it, and open a pull request.
-Do not push directly to `main`. In the pull request, include the output of `evaluate_clips.py`
-before and after your change.
-
-Never commit WiFi names or passwords.
+- About 5 fps at 320x240, so the car must move slowly.
+- Camera is slow in dim light and the OV5640 runs hot (the heat settings keep it normal).
+- The model decides from a single frame and was trained on one track.
+- Possible next steps: steering value instead of 4 classes, several frames as input, more varied data,
+  or road segmentation instead of button classification.
